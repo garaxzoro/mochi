@@ -136,7 +136,9 @@ textarea.input{min-height:96px;resize:vertical;line-height:1.5}
 @keyframes fade{from{opacity:0}to{opacity:1}}
 #toast{position:fixed;left:50%;bottom:calc(var(--safe-b) + 96px);transform:translateX(-50%) translateY(20px);background:var(--ink);color:#fff;padding:10px 16px;border-radius:14px;font-size:14px;opacity:0;pointer-events:none;transition:.25s;z-index:60;max-width:88vw;text-align:center}
 #toast.show{opacity:1;transform:translateX(-50%)}
-#toast.has-undo{pointer-events:auto;min-width:280px;display:flex;align-items:center;gap:12px;text-align:left}
+#toast.show.has-undo{pointer-events:auto}
+#toast:not(.show){pointer-events:none!important;visibility:hidden;transition:opacity .25s,transform .25s,visibility 0s .25s}
+#toast.has-undo{min-width:280px;display:flex;align-items:center;gap:12px;text-align:left}
 #toast .undo{flex-shrink:0;min-height:36px;padding:0 14px;border:0;border-radius:10px;background:#fff;color:var(--ink);font-size:14px;font-weight:700}
 .celebrate{position:fixed;inset:0;z-index:50;display:flex;align-items:center;justify-content:center;background:rgba(251,246,239,.92);animation:fade .2s}
 .celebrate .box{display:flex;flex-direction:column;align-items:center;gap:10px;padding:24px;text-align:center}
@@ -149,3 +151,23 @@ textarea.input{min-height:96px;resize:vertical;line-height:1.5}
 .danger{color:#A33A33}
 .center{text-align:center}
 .hidden{display:none!important}
+
+/* 168 月曆 */
+.stat3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;text-align:center}
+.stat3 b{display:block;font-family:'Huninn',sans-serif;font-size:28px;font-weight:400;line-height:1.2}
+.stat3 .small{display:block;line-height:1.45;margin-top:2px}
+.cal-h,.cal{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:4px;text-align:center}
+.cal-h{font-size:11px;color:var(--muted);margin-bottom:4px}
+.cal button,.cal span{height:40px;border-radius:20px;border:0;background:transparent;font-size:14px;color:var(--ink);padding:0;font-family:inherit;display:flex;align-items:center;justify-content:center}
+.cal .done{background:#4E7F4A;color:#fff;font-weight:700}
+.cal .part{background:#F3D27A;color:#5C430B;font-weight:700}
+.cal .miss{background:#E9E2DA;color:#6E5A50}
+.cal .out{color:#CBB8A8}
+.cal .today{box-shadow:inset 0 0 0 2px var(--ink)}
+.cal .sel{outline:2px solid var(--gold);outline-offset:1px}
+.legend{display:flex;flex-wrap:wrap;gap:6px 14px;font-size:11px;color:var(--ink2);margin-top:12px}
+.legend i{display:inline-block;width:12px;height:12px;border-radius:6px;margin-right:4px;vertical-align:-1px}
+/* 麻糬鼓勵卡片 */
+.note{display:flex;gap:12px;align-items:flex-start;background:#fff;border:1px solid var(--line);border-radius:18px;padding:12px 14px;font-size:14px;line-height:1.6}
+.note+.note{margin-top:8px}
+.note .ic{width:36px;height:36px;border-radius:18px;display:flex;align-items:center;justify-content:center;flex-shrink:0;font-size:12px;font-weight:700}
