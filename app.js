@@ -11,6 +11,7 @@ const round = (n, d) => { const p = Math.pow(10, d || 0); return Math.round((Num
 const clamp = (n, a, b) => Math.max(a, Math.min(b, n));
 const pick = arr => arr[Math.floor(Math.random() * arr.length)];
 const WEEK = ['日', '一', '二', '三', '四', '五', '六'];
+const APP_VER = '1.4';
 
 function toLocal(d) { return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + 'T' + pad(d.getHours()) + ':' + pad(d.getMinutes()); }
 function parseLocal(s) { if (!s) return new Date(NaN); const [d, t] = s.split('T'); const [y, m, dd] = d.split('-').map(Number); const [h, mi] = (t || '00:00').split(':').map(Number); return new Date(y, m - 1, dd, h || 0, mi || 0); }
@@ -49,17 +50,21 @@ function passcode() { return LS.get('pass', ''); }
 function isDemo() { return apiUrl() === 'demo'; }
 
 class OfflineError extends Error { }
+class SlowError extends Error { }
 
 async function api(action, payload) {
   if (isDemo()) return demoApi(action, payload || {});
   if (!navigator.onLine) throw new OfflineError('offline');
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), action === 'analyze' ? 60000 : 25000);
+  const limit = action === 'analyze' ? 110000 : action === 'note' ? 70000 : 25000;
+  let timedOut = false;
+  const timer = setTimeout(() => { timedOut = true; ctrl.abort(); }, limit);
   let res;
   try {
     res = await fetch(apiUrl(), { method: 'POST', body: JSON.stringify(Object.assign({ action, pass: passcode() }, payload || {})), signal: ctrl.signal, redirect: 'follow' });
   } catch (e) {
-    throw new OfflineError('network');
+    if (timedOut) throw new SlowError('slow');
+    throw new OfflineError(navigator.onLine ? 'network' : 'offline');
   } finally { clearTimeout(timer); }
   let data;
   try { data = await res.json(); } catch (e) { throw new Error('伺服器回應看不懂，請確認 Apps Script 網址是否正確'); }
@@ -81,6 +86,7 @@ function demoApi(action, p) {
     if (action === 'saveFav') { const i = db.favorites.findIndex(f => f.id === p.fav.id); if (i >= 0) db.favorites[i] = p.fav; else db.favorites.push(p.fav); save(); return resolve({ ok: true }); }
     if (action === 'delFav') { db.favorites = db.favorites.filter(f => f.id !== p.id); save(); return resolve({ ok: true }); }
     if (action === 'analyze') return resolve({ ok: true, result: demoMeal(p.text) });
+    if (action === 'note') return resolve({ ok: true, cards: localNoteCards(p.summary) });
     resolve({ ok: false, error: '未知的動作' });
   }, action === 'analyze' ? 1200 : 200));
 }
@@ -105,6 +111,7 @@ function seedDemo() {
     recs.push({ id: uid(), type: 'water', at: base + 'T14:00', data: { ml: i % 4 ? 800 : 500 } });
     if (i % 2) recs.push({ id: uid(), type: 'exercise', at: base + 'T19:00', data: { kind: 'walk', label: '散步', minutes: 20 + (i % 3) * 10, level: 2, kcal: 100 } });
     recs.push({ id: uid(), type: 'meal', at: base + 'T12:30', data: { meal: '午餐', name: '雞腿便當', store: '', items: demoMeal().items.map(x => Object.assign({ mult: 1 }, x)), comment: '' } });
+    { const hrs = [16.5, 17, 14, 16, 0, 13, 16.5, 17, 16, 10, 16, 15, 16.5][i - 1]; if (hrs) { const end = base + 'T12:00'; const st = toLocal(new Date(parseLocal(end).getTime() - hrs * 3600000)); recs.push({ id: uid(), type: 'fast', at: end, data: { start: st, end, hours: hrs } }); } }
     recs.push({ id: uid(), type: 'meal', at: base + 'T19:30', data: { meal: '晚餐', name: '代餐奶昔', store: '', items: [{ name: '代餐奶昔', portion: '1 瓶', kcal: 220, protein: 20, carbs: 22, fat: 6, fiber: 5, sodium: 200, sugar: 10, mult: 1 }], comment: '' } });
   }
   return { settings: {}, records: recs, favorites: [] };
@@ -140,7 +147,8 @@ function calcTargets() {
     const bmr = 10 * w + 6.25 * Number(s.height) - 5 * age + (s.sex === 'male' ? 5 : -161);
     const tdee = bmr * (ACT_FACTOR[s.activity || 'sit'] || 1.2);
     const deficit = Number(s.speed) === 0.25 ? 275 : 550;
-    kcal = Math.max(s.sex === 'male' ? 1500 : 1200, Math.round((tdee - deficit) / 10) * 10);
+    // 熱量目標不低於基礎代謝率，也不低於一般建議下限（女性 1200、男性 1500），避免吃太少反而讓代謝變慢
+    kcal = Math.round(Math.max(s.sex === 'male' ? 1500 : 1200, bmr, tdee - deficit) / 10) * 10;
     protein = Math.round(w * 1.1);
     water = clamp(Math.round(w * 30 / 100) * 100, 1500, 3000);
   }
@@ -197,7 +205,7 @@ function xpInfo() {
   let xp = 0, streak = 0, prev = null, best = 0;
   days.forEach(k => {
     const cnt = {};
-    byDay[k].forEach(r => { const rule = XP_RULE[r.type]; if (!rule) return; cnt[r.type] = (cnt[r.type] || 0) + 1; if (cnt[r.type] <= rule[1]) xp += rule[0]; });
+    byDay[k].forEach(r => { const rule = XP_RULE[r.type]; if (!rule) return; if (r.type === 'fast' && Number(r.data && r.data.hours) < 12) return; cnt[r.type] = (cnt[r.type] || 0) + 1; if (cnt[r.type] <= rule[1]) xp += rule[0]; });
     if (prev && dayKey(addDays(parseLocal(prev + 'T12:00'), 1)) === k) streak++; else streak = 1;
     if (streak % 3 === 0) xp += 20;
     best = Math.max(best, streak); prev = k;
@@ -236,17 +244,12 @@ function petImg(m, scene) { const st = stageOf(xpInfo().lv).n; return 'img/lv' +
 
 /* 麻糬的話 */
 function greeting() {
-  const away = daysAway(); const h = new Date().getHours();
-  const t = calcTargets(); const d = dayStats(todayKey());
-  if (S.records.length === 0) return '你好，我是麻糬！我們一起慢慢養成好習慣吧。先從喝一杯水開始好嗎？';
-  if (away >= 7) return '好久不見，我一直在這裡等你喔。不用補很多，今天記一杯水就很棒了。';
-  if (away >= 2) return pick(['你' + away + '天沒來了，我有一點點想你。記一杯水就好，好嗎？', '歡迎回來！不用急著補，從現在開始就好。', '我有乖乖等你喔，今天想從哪裡開始呢？']);
-  if (h >= 23 || h < 6) return pick(['夜深了，早點休息吧，睡飽也是減重的一部分喔。', '呼…好睏。今天辛苦了，記得好好睡。']);
-  if (d.water >= t.water && d.exMin >= t.exercise) return pick(['今天喝水和運動都達標了！你好厲害，我的耳朵都豎起來了。', '全部完成！今天的你閃閃發亮。']);
-  if (h < 11) return pick(['早安！今天也慢慢來就好喔。', '早安～先喝一杯水，讓身體醒過來吧。', '新的一天開始了，我陪你一起。']);
-  if (d.water < t.water * 0.4 && h >= 14) return pick(['下午了，水喝得有點少，來一杯吧？', '我口渴了…你也一起喝杯水好嗎？']);
-  if (d.exMin === 0 && h >= 17) return pick(['晚上要不要一起散步十分鐘？一點點也很好。', '今天還沒動一動，伸展一下也算數喔。']);
-  return pick(['你今天也很努力喔！', '有記錄就是進步，我都看到了。', '一步一步來，我們一起冒險。', '慢慢來沒關係，重要的是不放棄。']);
+  if (S.records.length === 0) return '你好，我是麻糬！我們一起慢慢來吧。';
+  if (daysAway() >= 2) return '好久不見，歡迎回來！';
+  const h = new Date().getHours();
+  if (h >= 5 && h < 11) return '早安！今天也一起加油。';
+  if (h >= 11 && h < 17) return '午安！記得喝水喔。';
+  return '晚安～今天辛苦了。';
 }
 function cheer(type, extra) {
   const bank = {
@@ -263,6 +266,7 @@ function cheer(type, extra) {
 /* ========== 畫面骨架 ========== */
 function render() {
   const view = $('#view');
+  if (S.loaded) autoFastCheck();
   if (!apiUrl() || (!isDemo() && !passcode())) { view.innerHTML = vSetup(); $('#tabbar').innerHTML = ''; return; }
   if (!S.loaded) { view.innerHTML = '<div class="loading"><div class="spin"></div>麻糬正在整理背包…</div>'; renderTabs(); return; }
   const r = route || 'home';
@@ -291,9 +295,11 @@ function toast(msg, opt) {
 function backBar(title, to) { return '<div class="back"><a class="icon-btn" href="#' + (to || 'home') + '" aria-label="返回">' + I.back + '</a><h1 class="h1" style="font-size:22px">' + title + '</h1></div>'; }
 
 /* 時間選擇（補記用） */
+function timeSet(key) { return !!V['_set_' + key]; }
+function atOf(key) { return timeSet(key) && V[key] ? V[key] : nowLocal(); }
 function timePicker(key) {
-  const v = V[key] || nowLocal();
-  const isNow = Math.abs(parseLocal(v) - new Date()) < 90000;
+  const v = atOf(key);
+  const isNow = !timeSet(key) || Math.abs(parseLocal(v) - new Date()) < 90000;
   const y = toLocal(addDays(parseLocal(nowLocal()), -1));
   const isY = dayKey(v) === dayKey(y);
   return '<div class="row wrap"><span class="small">時間</span>' +
@@ -359,7 +365,13 @@ function fastCard() {
   const since = parseLocal(fs.since);
   if (fs.mode === 'fasting') {
     const el = now - since, left = since.getTime() + fastH * 3600000 - now;
-    return '<div class="fast dark between"><div><div class="small">' + (24 - windowHours()) + ':' + windowHours() + ' 斷食中</div><div class="big">' + durText(el) + '</div><div class="small">從' + whenLabel(fs.since) + '開始，' + (left > 0 ? '再撐 ' + durText(left) : '已達標，可以進食了') + '</div></div>' +
+    if (el > 24 * 3600000) {
+      const meal = S.records.find(r => r.type === 'meal' && r.at > fs.since);
+      return '<div class="card mt say" style="align-items:center"><img src="' + petImg('worried') + '" alt="麻糬" style="width:72px;height:72px"><div class="stack" style="flex:1"><div class="bubble">斷食已經超過 24 小時了，是不是忘記按「開始進食」？' + (meal ? '你在 ' + whenLabel(meal.at) + ' 有記錄餐點，是那時候開始吃的嗎？' : '') + '</div>' +
+        '<div class="grid2">' + (meal ? '<button class="btn btn-rose" data-act="fast-eat-at" data-at="' + meal.at + '">對</button>' : '') + '<button class="btn btn-ghost" data-act="fast-eat">' + (meal ? '改時間' : '選開始吃的時間') + '</button></div>' +
+        '<button class="btn btn-ghost" data-act="fast-reset" style="min-height:40px;font-size:13px">不算這次，重新開始</button></div></div>';
+    }
+    return '<div class="fast dark between"><div><div class="small">' + (24 - windowHours()) + ':' + windowHours() + ' 斷食中</div><div class="big">' + durText(el) + '</div><div class="small">從' + whenLabel(fs.since) + '開始，' + (left > 0 ? '再撐 ' + durText(left) : '已達標，可以進食了') + '</div>' + (fs.auto ? '<button data-act="fast-start" style="margin-top:4px;padding:4px 0;border:0;background:transparent;color:var(--cream-on-dark);font-size:12px;text-decoration:underline">依昨天晚餐時間自動開始，點這裡修改</button>' : '') + '</div>' +
       '<button class="btn btn-light" data-act="fast-eat">開始進食</button></div>';
   }
   // 進食中
@@ -373,6 +385,22 @@ function fastCard() {
   return '<div class="fast eat stack"><div class="between" style="align-items:flex-start"><div><div class="small">進食窗口中，' + hm(fs.since) + ' 開始</div><div class="big">還剩 ' + durText(left) + '</div><div class="small">' + hm(toLocal(new Date(end))) + ' 窗口關閉</div></div><img src="' + petImg('normal') + '" alt="" style="width:56px;height:56px;object-fit:contain"></div>' +
     '<div class="bar"><i style="width:' + Math.round(clamp((now - since) / (windowHours() * 3600000), 0, 1) * 100) + '%"></i></div>' +
     '<button class="btn btn-dark" data-act="fast-done">吃完了，開始斷食</button><div class="small">忘了按也沒關係，會用最後一筆餐點的時間當起點</div></div>';
+}
+/* 忘記按「開始斷食」時，跨日後自動用前一天最後一餐（晚餐）的時間開始計算；看起來不合理就留給首頁卡片詢問 */
+function autoFastCheck() {
+  const fs = fastState();
+  if (!fs || fs.mode !== 'eating' || S.settings.fastOff === true) return;
+  const today = todayKey(), eatDay = dayKey(fs.since);
+  if (eatDay >= today) return;
+  if (!isDemo() && !navigator.onLine) return;
+  const meals = S.records.filter(r => r.type === 'meal' && r.at >= fs.since && dayKey(r.at) < today);
+  if (!meals.length) return;
+  const last = meals[meals.length - 1];
+  const hr = parseLocal(last.at).getHours();
+  const tooLong = Date.now() - parseLocal(last.at).getTime() > 30 * 3600000;
+  if (!(last.data.meal === '晚餐' || hr >= 16) || tooLong) return;
+  setFast({ mode: 'fasting', since: last.at, auto: true });
+  toast('昨天忘記按開始斷食，麻糬幫你從晚餐 ' + hm(last.at) + ' 開始計算');
 }
 function suggestFastStart(sinceStr) {
   const meals = S.records.filter(r => r.type === 'meal' && r.at >= sinceStr);
@@ -458,7 +486,7 @@ function vMeal() {
     V.init = true; V.mode = V.mode || 'photo'; V.at = V.at || nowLocal(); V.addFav = V.addFav !== false;
     if (V.editId) {
       const r = S.records.find(x => x.id === V.editId);
-      if (r) { V.at = r.at; V.meal = r.data.meal; V.store = r.data.store || ''; V.result = JSON.parse(JSON.stringify({ name: r.data.name, items: r.data.items, comment: r.data.comment })); V.addFav = false; }
+      if (r) { V.at = r.at; V._set_at = true; V.meal = r.data.meal; V.store = r.data.store || ''; V.result = JSON.parse(JSON.stringify({ name: r.data.name, items: r.data.items, comment: r.data.comment })); V.addFav = false; }
     }
   }
   if (!V.meal) V.meal = mealTypeFor(V.at);
@@ -470,16 +498,18 @@ function vMeal() {
         '<label class="photo-ph' + (V.img ? ' mt' : '') + '" style="' + (V.img ? 'height:52px;flex-direction:row' : '') + '">' + I.cam + (V.img ? '換一張' : '拍照或選一張照片') +
         '<input type="file" accept="image/*" data-change="meal-file" style="display:none"></label></div>' +
         '<label class="small mt" style="display:block" for="m-note">補充說明（可不填，例如：飯只吃一半）</label><input id="m-note" class="input mt" style="margin-top:6px" data-change="meal-note" value="' + esc(V.note || '') + '">' +
-        '<button class="btn btn-rose btn-big btn-block mt" data-act="meal-analyze"' + (V.img ? '' : ' disabled') + '>請 AI 幫我估算</button>';
+        (V.failMsg ? '<div class="say mt"><img src="' + petImg('worried') + '" alt="麻糬"><div class="bubble" style="font-size:13px">' + esc(V.failMsg) + '</div></div>' : '') +
+        '<button class="btn btn-rose btn-big btn-block mt" data-act="meal-analyze"' + (V.img ? '' : ' disabled') + '>' + (V.failMsg ? '再試一次' : '請 AI 幫我估算') + '</button>';
     } else if (V.mode === 'text') {
       h += '<textarea class="input mt" data-change="meal-text" placeholder="例如：7-11 雞胸肉沙拉一盒、無糖豆漿一瓶" aria-label="描述你吃了什麼">' + esc(V.text || '') + '</textarea>' +
-        '<button class="btn btn-rose btn-big btn-block mt" data-act="meal-analyze">請 AI 幫我估算</button>';
+        (V.failMsg ? '<div class="say mt"><img src="' + petImg('worried') + '" alt="麻糬"><div class="bubble" style="font-size:13px">' + esc(V.failMsg) + '</div></div>' : '') +
+        '<button class="btn btn-rose btn-big btn-block mt" data-act="meal-analyze">' + (V.failMsg ? '再試一次' : '請 AI 幫我估算') + '</button>';
     } else {
       h += S.favs.length ? '<div class="list mt">' + S.favs.map(f => '<div class="li" style="padding-right:6px"><button style="flex:1;border:0;background:transparent;text-align:left;font-size:14px;padding:6px 0" data-act="fav-use" data-id="' + f.id + '">' + esc(f.name) + (f.store ? ' <span class="pill">' + esc(f.store) + '</span>' : '') + '<div class="small">' + mealTotals(f.items).kcal + ' 大卡</div></button><button class="icon-btn" aria-label="刪除 ' + esc(f.name) + '" data-act="fav-del" data-id="' + f.id + '">' + I.x + '</button></div>').join('') + '</div>' : '<div class="list mt"><div class="empty">還沒有常用餐點。記錄餐點時勾選「加入常用清單」就會出現在這裡。</div></div>';
     }
     return h;
   }
-  if (V.busy) return h + '<div class="loading"><img src="' + petImg('normal') + '" alt="" style="width:120px;height:120px;object-fit:contain"><div class="spin"></div>麻糬正在仔細看你的餐點…</div>';
+  if (V.busy) return h + '<div class="loading"><img src="' + petImg('normal') + '" alt="" style="width:120px;height:120px;object-fit:contain"><div class="spin"></div><div>麻糬正在仔細看你的餐點…</div><div id="busy-sec" style="font-size:20px;color:var(--ink)">' + Math.round((Date.now() - (V.busyStart || Date.now())) / 1000) + ' 秒</div><div class="small center" style="max-width:260px">照片通常要 10 到 30 秒。等待時先不要切到別的 App，不然連線會被手機中斷。</div></div>';
   // 結果
   const R = V.result; const tot = mealTotals(R.items);
   if (V.img && !V.editId) h += '<img class="photo" src="' + V.img + '" alt="餐點照片" style="max-height:140px">';
@@ -504,11 +534,11 @@ function compressImage(file) {
   return new Promise((resolve, reject) => {
     const url = URL.createObjectURL(file); const img = new Image();
     img.onload = () => {
-      const max = 1024; let w = img.naturalWidth, h = img.naturalHeight; const s = Math.min(1, max / Math.max(w, h));
+      const max = 800; let w = img.naturalWidth, h = img.naturalHeight; const s = Math.min(1, max / Math.max(w, h));
       w = Math.round(w * s); h = Math.round(h * s);
       const c = document.createElement('canvas'); c.width = w; c.height = h;
       c.getContext('2d').drawImage(img, 0, 0, w, h); URL.revokeObjectURL(url);
-      resolve(c.toDataURL('image/jpeg', 0.72));
+      resolve(c.toDataURL('image/jpeg', 0.68));
     };
     img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('照片讀不到，換一張試試')); };
     img.src = url;
@@ -562,12 +592,13 @@ function vExercise() {
 
 /* ========== 報表 ========== */
 function vReport() {
+  if (V.rtab === 'fast') return v168();
   if (!V.range) V.range = 7;
   if (!V.day) V.day = todayKey();
   const t = calcTargets(); const N = V.range;
   const days = []; for (let i = N - 1; i >= 0; i--) days.push(dayKey(addDays(new Date(), -i)));
   const stats = days.map(dayStats);
-  let h = '<div class="hd"><h1 class="h1">冒險日誌</h1><div class="seg" style="width:150px"><button class="' + (N === 7 ? 'on' : '') + '" data-act="rep-range" data-v="7">本週</button><button class="' + (N === 30 ? 'on' : '') + '" data-act="rep-range" data-v="30">本月</button></div></div>';
+  let h = repHead() + '<div class="seg" style="margin-bottom:12px"><button class="' + (N === 7 ? 'on' : '') + '" data-act="rep-range" data-v="7">本週</button><button class="' + (N === 30 ? 'on' : '') + '" data-act="rep-range" data-v="30">本月</button></div>';
   h += weightCard(N === 7 ? 14 : 60);
   // 喝水與運動
   const wDone = stats.filter(s => s.water >= t.water).length;
@@ -580,11 +611,73 @@ function vReport() {
   const avgP = eat.length ? Math.round(eat.reduce((a, s) => a + s.protein, 0) / eat.length) : 0;
   h += '<div class="card mt stack"><div class="h2">熱量與蛋白質　' + (N === 7 ? '本週' : '本月') + '平均</div>' + (eat.length ? '<span class="small">以有記錄餐點的 ' + eat.length + ' 天計算</span>' : '') +
     meter('熱量', avgK + ' / ' + t.kcal + ' 大卡', avgK / t.kcal, '#C2554D', '#F4DEDA') + meter('蛋白質', avgP + ' / ' + t.protein + ' g', avgP / t.protein, '#D9A441', '#F1E8DE') + '</div>';
-  h += '<div class="say mt"><img src="' + petImg('happy') + '" alt="麻糬"><div class="bubble" style="font-size:13px">' + esc(weekTalk(stats, t)) + '</div></div>';
   // 單日紀錄
   h += '<div class="sec between"><span>查看某一天</span><input type="date" data-change="rep-day" value="' + V.day + '" max="' + todayKey() + '" aria-label="選擇日期" style="border:1px solid var(--line);border-radius:10px;padding:6px 8px;background:#fff;font-size:16px"></div>';
   const recs = recsOn(V.day).slice().reverse();
   h += recs.length ? '<div class="list">' + recs.map(r => '<button class="li" data-act="' + (r.type === 'meal' ? 'edit-meal' : 'rec-edit') + '" data-id="' + r.id + '"><span>' + hm(r.at) + '　' + recDesc(r) + '</span><span class="r">修改</span></button>').join('') + '</div>' : '<div class="list"><div class="empty">這天沒有紀錄</div></div>';
+  return h;
+}
+function repHead() {
+  const f = V.rtab === 'fast';
+  return '<div class="hd"><h1 class="h1">冒險日誌</h1><div class="seg" style="width:150px"><button class="' + (f ? '' : 'on') + '" data-act="rep-tab" data-v="all">總覽</button><button class="' + (f ? 'on' : '') + '" data-act="rep-tab" data-v="fast">168</button></div></div>';
+}
+/* 168：每天以「結束斷食」那天計算，同一天取最長的一次 */
+function fastByDay() {
+  const m = {};
+  S.records.forEach(r => { if (r.type !== 'fast') return; const k = dayKey(r.data.end || r.at); const hrs = Number(r.data.hours) || 0; (m[k] = m[k] || []).push(r); if (!m[k].best || hrs > m[k].best) m[k].best = hrs; });
+  return m;
+}
+function fastLevel(hrs) { return hrs >= 16 ? 'done' : hrs >= 12 ? 'part' : 'miss'; }
+function fastStreak(fb) {
+  let d = new Date(); let k = dayKey(d);
+  if (!(fb[k] && fb[k].best >= 16)) { d = addDays(d, -1); k = dayKey(d); }
+  let n = 0; while (fb[k] && fb[k].best >= 16) { n++; d = addDays(d, -1); k = dayKey(d); }
+  return n;
+}
+function v168() {
+  const tk = todayKey(); const ym = V.month || tk.slice(0, 7);
+  const y = Number(ym.slice(0, 4)), mo = Number(ym.slice(5, 7));
+  const nDays = new Date(y, mo, 0).getDate(), lead = new Date(y, mo - 1, 1).getDay();
+  const fb = fastByDay();
+  const firstUse = S.records.length ? dayKey(S.records[0].at) : tk;
+  let done = 0, part = 0, denom = 0, sumH = 0, cntH = 0;
+  const cells = [];
+  for (let i = 0; i < lead; i++) cells.push('<span></span>');
+  for (let d = 1; d <= nDays; d++) {
+    const k = ym + '-' + pad(d); const f = fb[k]; const lv = f ? fastLevel(f.best) : 'miss';
+    let cls;
+    if (k > tk) cls = 'out';
+    else if (k < firstUse && !f) cls = 'out';
+    else {
+      if (!(k === tk && lv !== 'done')) denom++;
+      if (lv === 'done') done++; else if (lv === 'part') part++;
+      if (f) { sumH += f.best; cntH++; }
+      cls = (k === tk && !f) ? '' : lv;
+    }
+    if (k === tk) cls += ' today';
+    if (k === V.calDay) cls += ' sel';
+    const label = mo + '月' + d + '日' + (f ? '，斷食 ' + f.best + ' 小時' : '');
+    cells.push(k > tk ? '<span class="' + cls + '">' + d + '</span>' : '<button class="' + cls + '" data-act="cal-day" data-k="' + k + '" aria-label="' + label + '">' + d + '</button>');
+  }
+  const rate = denom ? Math.round(done / denom * 100) : 0;
+  const avg = cntH ? round(sumH / cntH, 1) : 0;
+  const isNow = ym === tk.slice(0, 7);
+  let h = repHead();
+  if (!denom) h += '<div class="card center sub">' + (isNow ? '這個月還沒有 168 紀錄，完成一次就會開始統計' : mo + ' 月沒有 168 紀錄') + '</div>';
+  else h += '<div class="card stat3"><div><b style="color:var(--green-d)">' + rate + '%</b><span class="small">' + (isNow ? '本月' : mo + ' 月') + '完成率<br>' + done + ' / ' + denom + ' 天</span></div>' +
+    '<div><b>' + fastStreak(fb) + ' 天</b><span class="small">目前連續完成<br>差一點 ' + part + ' 天</span></div>' +
+    '<div><b>' + avg + '</b><span class="small">平均斷食<br>小時</span></div></div>';
+  h += '<div class="card mt"><div class="between" style="margin-bottom:8px"><button class="icon-btn" aria-label="上個月" data-act="cal-prev">' + I.back + '</button><div class="h2">' + y + ' 年 ' + mo + ' 月</div><button class="icon-btn" aria-label="下個月" data-act="cal-next"' + (isNow ? ' disabled style="opacity:.3"' : '') + ' ><span style="display:inline-block;transform:scaleX(-1)">' + I.back + '</span></button></div>' +
+    '<div class="cal-h">' + WEEK.map(w => '<span>' + w + '</span>').join('') + '</div><div class="cal">' + cells.join('') + '</div>' +
+    '<div class="legend"><span><i style="background:#4E7F4A"></i>完成 16 小時以上</span><span><i style="background:#F3D27A"></i>12 到 16 小時</span><span><i style="background:#E9E2DA"></i>未滿 12 小時或沒記錄</span><span><i style="box-shadow:inset 0 0 0 2px #3F2A21"></i>今天</span></div></div>';
+  if (firstUse > ym + '-01' && firstUse.slice(0, 7) === ym) h += '<p class="small" style="margin:8px 4px 0">完成率從你開始使用 App 的 ' + Number(firstUse.slice(5, 7)) + '/' + Number(firstUse.slice(8)) + ' 起算，今天還沒完成的話先不算進分母。</p>';
+  const sel = (V.calDay && V.calDay.slice(0, 7) === ym) ? V.calDay : (isNow ? tk : null);
+  if (!sel) return h;
+  const list = (fb[sel] || []).slice();
+  h += '<div class="sec">' + mdLabel(sel + 'T12:00') + '</div>';
+  if (list.length) h += '<div class="list">' + list.map(r => { const lv = fastLevel(Number(r.data.hours)); return '<button class="li" data-act="fast-edit" data-id="' + r.id + '"><span><b>斷食 ' + r.data.hours + ' 小時</b>　<span class="pill" style="background:' + (lv === 'done' ? '#DDEADB' : lv === 'part' ? '#FBEFC9' : '#EFE9E2') + '">' + (lv === 'done' ? '完成' : lv === 'part' ? '差一點' : '未滿 12 小時') + '</span><div class="small">' + whenLabel(r.data.start) + ' 到 ' + whenLabel(r.data.end) + '</div></span><span class="r">修改</span></button>'; }).join('') + '</div>';
+  else h += '<div class="list"><div class="empty">這天沒有 168 紀錄</div></div>';
+  if (sel <= tk) h += '<button class="btn btn-ghost btn-block mt" data-act="fast-add" data-k="' + sel + '">＋ 補記這天的 168</button>';
   return h;
 }
 function recDesc(r) {
@@ -641,15 +734,78 @@ function weekTalk(stats, t) {
 
 /* ========== 麻糬 ========== */
 function vPet() {
-  const xi = xpInfo(), st = stageOf(xi.lv), m = mood(), nxt = STAGES[st.n] || null;
-  let h = '<div class="hd"><h1 class="h1">麻糬的冒險</h1><span class="sub">連續記錄 ' + xi.streak + ' 天</span></div>';
-  h += '<div class="card pet-hero"><div class="bubble" style="align-self:stretch;text-align:center">' + esc(V.greet || (V.greet = greeting())) + '</div><img src="' + petImg(m) + '" alt="麻糬">' +
+  const xi = xpInfo(), st = stageOf(xi.lv), m = mood();
+  let h = '<div class="hd"><h1 class="h1">麻糬</h1><span class="sub">連續記錄 ' + xi.streak + ' 天</span></div>';
+  h += '<div class="card pet-hero"><img src="' + petImg(m) + '" alt="麻糬">' +
     '<div style="font-family:Huninn;font-size:18px">Lv ' + xi.lv + ' ' + st.name + '</div><div class="stack" style="align-self:stretch;gap:4px"><div class="bar" style="height:10px"><i style="width:' + Math.round(xi.cur / xi.need * 100) + '%"></i></div>' +
-    '<div class="between small"><span>EXP ' + xi.cur + ' / ' + xi.need + '</span><span>' + (nxt ? 'Lv ' + nxt.from + ' 成為' + nxt.name : '已是最高階段') + '</span></div></div></div>';
-  h += '<div class="sec">升級之路</div><div class="grid4" style="gap:6px">' + STAGES.map(s => '<div class="stage' + (s.n === st.n ? ' on' : '') + (s.n > st.n ? ' lock' : '') + '">' + s.name + '<div>' + (s.to > 900 ? 'Lv ' + s.from + ' 以上' : 'Lv ' + s.from + ' 到 ' + s.to) + '</div></div>').join('') + '</div>';
-  h += '<div class="card mt grid2" style="gap:6px 12px;font-size:13px"><span>記錄一餐　+10</span><span>喝一次水　+5</span><span>運動一次　+15</span><span>量體重　+10</span><span>斷食完成　+10</span><span>每連續 3 天　+20</span></div>';
-  h += '<p class="small center mt">累積經驗值 ' + xi.xp + '　最長連續 ' + xi.best + ' 天</p>';
+    '<div class="small" style="text-align:right">EXP ' + xi.cur + ' / ' + xi.need + '</div></div></div>';
+  h += '<div class="sec">麻糬這週看到的你</div>' + noteHtml();
+  ensureDailyNote();
   return h;
+}
+const NOTE_IC = {
+  fast: ['#DDEADB', '<span style="color:#3E6A3A">168</span>'],
+  water: ['#DCE8F1', '<svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#2B5A7E" stroke-width="2" stroke-linejoin="round"><path d="M12 3.5c3 4 5.5 7 5.5 10a5.5 5.5 0 01-11 0c0-3 2.5-6 5.5-10z"/></svg>'],
+  weight: ['#F8E4DF', '<svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#A8433C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7l6 6 4-4 6 6"/><path d="M20 10v5h-5"/></svg>'],
+  exercise: ['#F1E8DE', '<svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#5E4639" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="13" cy="4.5" r="1.8"/><path d="M9 21l2.5-6.5L14 17v4M7 12l3-4h4l2 3h3M11.5 14.5L10 8"/></svg>'],
+  meal: ['#FBEFC9', '<svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#6B4E10" stroke-width="2" stroke-linecap="round"><path d="M4 12h16a8 8 0 01-16 0zM8 8c0-2 2-2 2-4M13 8c0-2 2-2 2-4"/></svg>'],
+  cheer: ['#F8E4DF', '<svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="#C2554D"><path d="M12 20s-7-4.4-7-10a4 4 0 017-2.6A4 4 0 0119 10c0 5.6-7 10-7 10z"/></svg>']
+};
+const noteState = { loading: false, tried: '' };
+function noteHtml() {
+  const n = S.settings.dailyNote;
+  const cards = (n && n.date === todayKey() && Array.isArray(n.cards) && n.cards.length) ? n.cards : null;
+  if (!cards && noteState.loading) return '<div class="note"><div class="spin" style="margin:6px"></div><div>麻糬正在翻你這週的冒險日誌，等我一下下…</div></div>';
+  const list = cards || localNoteCards(buildSummary());
+  return list.map(c => { const ic = NOTE_IC[c.type] || NOTE_IC.cheer; return '<div class="note"><div class="ic" style="background:' + ic[0] + '">' + ic[1] + '</div><div>' + esc(c.text) + '</div></div>'; }).join('') +
+    '<p class="small center mt">' + (cards ? '每天第一次打開時，麻糬會重新看一次你的紀錄' : '連上網路後，麻糬會幫你寫今天專屬的話') + '</p>';
+}
+function buildSummary() {
+  const t = calcTargets(); const fb = fastByDay();
+  const day = k => { const d = dayStats(k); return { date: k, meals: d.meals, kcal: d.kcal, protein: d.protein, water: d.water, exerciseMin: d.exMin, fastHours: fb[k] ? fb[k].best : 0 }; };
+  const last7 = [], prev7 = [];
+  for (let i = 1; i <= 7; i++) last7.push(day(dayKey(addDays(new Date(), -i))));
+  for (let i = 8; i <= 14; i++) prev7.push(day(dayKey(addDays(new Date(), -i))));
+  const ws = S.records.filter(r => r.type === 'weight');
+  const avgW = (a, b) => { const lo = dayKey(addDays(new Date(), -b)), hi = dayKey(addDays(new Date(), -a)); const arr = ws.filter(r => { const k = dayKey(r.at); return k >= lo && k <= hi; }).map(r => Number(r.data.kg)); return arr.length ? round(arr.reduce((x, y) => x + y, 0) / arr.length, 1) : null; };
+  const cnt = (arr, f) => arr.filter(f).length;
+  const xi = xpInfo();
+  return {
+    today: todayKey(), goals: { kcal: t.kcal, protein: t.protein, water: t.water, exerciseMin: t.exercise, fastHours: 16 },
+    last7days: last7,
+    thisWeek: { fastDone16: cnt(last7, d => d.fastHours >= 16), fastPart12to16: cnt(last7, d => d.fastHours >= 12 && d.fastHours < 16), waterGoalDays: cnt(last7, d => d.water >= t.water), exerciseDays: cnt(last7, d => d.exerciseMin > 0), loggedMealDays: cnt(last7, d => d.meals > 0) },
+    lastWeek: { fastDone16: cnt(prev7, d => d.fastHours >= 16), waterGoalDays: cnt(prev7, d => d.water >= t.water), exerciseDays: cnt(prev7, d => d.exerciseMin > 0) },
+    weight: { avgThisWeek: avgW(0, 6), avgLastWeek: avgW(7, 13), goal: Number(S.settings.goalWeight) || null },
+    fastStreak: fastStreak(fb), logStreak: xi.streak, level: xi.lv, stage: stageOf(xi.lv).name
+  };
+}
+function localNoteCards(sm) {
+  sm = sm || buildSummary(); const w = sm.thisWeek, l = sm.lastWeek, out = [];
+  if (w.fastDone16) out.push({ type: 'fast', text: '這週 168 完成 ' + w.fastDone16 + ' 天' + (w.fastDone16 > l.fastDone16 ? '，比上週多 ' + (w.fastDone16 - l.fastDone16) + ' 天！' : '，好有毅力！') });
+  else if (w.fastPart12to16) out.push({ type: 'fast', text: '這週有 ' + w.fastPart12to16 + ' 天斷食超過 12 小時，再一點點就到 16 了，我陪你。' });
+  if (w.waterGoalDays) out.push({ type: 'water', text: '喝水達標 ' + w.waterGoalDays + ' 天，我的耳朵都亮晶晶的！' });
+  const a = sm.weight.avgThisWeek, b = sm.weight.avgLastWeek;
+  if (a && b && a < b) out.push({ type: 'weight', text: '體重七日平均比上週少了 ' + round(b - a, 1) + ' 公斤，慢慢來最穩。' });
+  if (w.exerciseDays) out.push({ type: 'exercise', text: '這週動了 ' + w.exerciseDays + ' 天，每一分鐘都算數喔。' });
+  else out.push({ type: 'exercise', text: '這週還沒一起散步，找一天帶我去走 10 分鐘好嗎？' });
+  if (out.length < 3) out.push({ type: 'cheer', text: '有在記錄就是在前進，我都看在眼裡。' });
+  return out.slice(0, 4);
+}
+async function ensureDailyNote() {
+  const tk = todayKey(); const n = S.settings.dailyNote;
+  if (!S.loaded || (n && n.date === tk) || noteState.loading || noteState.tried === tk) return;
+  if (S.records.length < 3) return;
+  if (!isDemo() && !navigator.onLine) return;
+  noteState.loading = true; noteState.tried = tk;
+  if ((route || 'home') === 'pet') render();
+  try {
+    const d = await api('note', { summary: buildSummary() });
+    const types = Object.keys(NOTE_IC);
+    const cards = (Array.isArray(d.cards) ? d.cards : []).filter(c => c && c.text).slice(0, 4).map(c => ({ type: types.indexOf(c.type) >= 0 ? c.type : 'cheer', text: String(c.text).slice(0, 80) }));
+    if (cards.length) saveSettings({ dailyNote: { date: tk, cards } }, true);
+  } catch (e) { /* 失敗就先用內建的話，下次打開 App 再請 Gemini 寫 */ }
+  noteState.loading = false;
+  if ((route || 'home') === 'pet' && !$('#sheet-root').innerHTML) render();
 }
 
 /* ========== 設定 ========== */
@@ -667,7 +823,7 @@ function vSettings() {
   h += '<div class="sec">168 斷食</div><div class="card" style="padding:4px 16px"><div class="field"><span>使用斷食計時</span><span class="row"><button class="chip' + (s.fastOff ? '' : ' on') + '" data-act="set" data-k="fastOff" data-v="0">開</button><button class="chip' + (s.fastOff ? ' on' : '') + '" data-act="set" data-k="fastOff" data-v="1">關</button></span></div>' +
     '<div class="field"><span>進食窗口長度</span><select data-change="set-sel" data-k="windowHours" aria-label="進食窗口長度">' + [6, 8, 10].map(x => '<option value="' + x + '"' + (windowHours() === x ? ' selected' : '') + '>' + x + ' 小時（' + (24 - x) + ':' + x + '）</option>').join('') + '</select></div></div>';
   h += '<div class="sec">連線</div><div class="card stack"><div class="small">' + (isDemo() ? '目前是試玩模式，資料只存在這支手機。' : '已連到你的 Google 試算表。') + '</div><button class="btn btn-ghost" data-act="reconnect">' + (isDemo() ? '改成正式連線' : '重新設定網址或通行碼') + '</button></div>';
-  h += '<p class="small center mt2">麻糬健康冒險 v1.0</p>';
+  h += '<p class="small center mt2">麻糬健康冒險 v' + APP_VER + '</p>';
   return h;
 }
 function fieldNum(k, label, v, ph) { return '<label class="field"><span>' + label + '</span><input type="number" inputmode="decimal" data-change="set-num" data-k="' + k + '" value="' + (v == null ? '' : esc(v)) + '" placeholder="' + esc(ph) + '"></label>'; }
@@ -682,12 +838,12 @@ function saveSettings(patch, noRender) {
 }
 
 /* ========== 底部面板 ========== */
-function openSheet(html) { $('#sheet-root').innerHTML = '<div class="sheet-bg" data-act="sheet-bg"><div class="sheet" role="dialog" aria-modal="true"><div class="grab"></div>' + html + '</div></div>'; }
+function openSheet(html) { const tt = $('#toast'); tt.classList.remove('show'); clearTimeout(toast._t); $('#sheet-root').innerHTML = '<div class="sheet-bg" data-act="sheet-bg"><div class="sheet" role="dialog" aria-modal="true"><div class="grab"></div>' + html + '</div></div>'; }
 function closeSheet() { $('#sheet-root').innerHTML = ''; V.sheet = null; }
 function sheetTime(key) { return timePicker(key); }
 
 function openWeight() {
-  V.wAt = nowLocal();
+  V.wAt = nowLocal(); V._set_wAt = false;
   const last = latestWeight();
   openSheet('<div class="h2">記錄體重</div><p class="small">不一定每天量，看長期趨勢就好</p>' +
     '<div class="row mt"><input id="wt" class="input" type="number" inputmode="decimal" step="0.1" value="' + (last || '') + '" placeholder="體重" style="font-size:24px;text-align:center"><span>kg</span></div>' +
@@ -695,7 +851,7 @@ function openWeight() {
 }
 function openRecEdit(id) {
   const r = S.records.find(x => x.id === id); if (!r) return;
-  V.sheet = { id }; V.eAt = r.at;
+  V.sheet = { id }; V.eAt = r.at; V._set_eAt = true;
   let body = '';
   if (r.type === 'water') body = '<label class="small">水量 mL</label><input id="e-val" class="input" type="number" inputmode="numeric" value="' + r.data.ml + '">';
   if (r.type === 'weight') body = '<label class="small">體重 kg</label><input id="e-val" class="input" type="number" inputmode="decimal" step="0.1" value="' + r.data.kg + '">';
@@ -709,9 +865,21 @@ function openOther() {
     '<label class="small mt" style="display:block" for="ex-custom">都不是？自己輸入</label><div class="row" style="margin-top:6px"><input id="ex-custom" class="input" placeholder="例如：跳舞" value="' + esc(V.custom || '') + '"><button class="btn btn-green" data-act="ex-pick-custom">好</button></div>');
 }
 function openFastTime(mode) {
-  V.fAt = nowLocal(); V.fMode = mode;
+  V.fAt = nowLocal(); V._set_fAt = false; V.fMode = mode;
   openSheet('<div class="h2">' + (mode === 'eat' ? '什麼時候開始吃的？' : '最後一口是什麼時候？') + '</div><div class="mt" id="f-time">' + sheetTime('fAt') + '</div><button class="btn btn-dark btn-big btn-block mt" data-act="fast-sheet-ok">確定</button>');
 }
+function openFastEdit(dayK, id) {
+  const r = id ? S.records.find(x => x.id === id) : null;
+  V.sheet = { fastId: r ? r.id : null };
+  if (r) { V.bfS = r.data.start; V.bfE = r.data.end; }
+  else { V.bfE = dayK + 'T12:00'; V.bfS = dayKey(addDays(parseLocal(dayK + 'T12:00'), -1)) + 'T20:00'; if (V.bfE > nowLocal()) V.bfE = nowLocal(); }
+  const pick = k => '<input type="datetime-local" class="input" data-change="bf-set" data-k="' + k + '" value="' + V[k] + '" max="' + nowLocal() + '">';
+  openSheet('<div class="h2">' + (r ? '修改 168 紀錄' : '補記 168') + '</div><div class="stack mt"><label class="small">最後一口（開始斷食）</label>' + pick('bfS') +
+    '<label class="small">開始進食（結束斷食）</label>' + pick('bfE') + '<div id="bf-h" class="h2" style="margin-top:4px">' + bfText() + '</div></div>' +
+    '<button class="btn btn-dark btn-big btn-block mt" data-act="fast-bf-save">儲存</button>' + (r ? '<button class="btn btn-ghost btn-block mt danger" data-act="fast-bf-del">刪除這筆</button>' : ''));
+}
+function bfHours() { return round((parseLocal(V.bfE) - parseLocal(V.bfS)) / 3600000, 1); }
+function bfText() { const hrs = bfHours(); if (!(hrs > 0)) return '結束時間要在開始之後喔'; const lv = fastLevel(hrs); return '共 ' + hrs + ' 小時，' + (lv === 'done' ? '完成 168' : lv === 'part' ? '差一點點' : '未滿 12 小時'); }
 function refreshSheetTime(key) {
   const map = { wAt: 'wt-time', eAt: 'e-time', fAt: 'f-time' };
   const el = map[key] && document.getElementById(map[key]);
@@ -738,23 +906,23 @@ A['setup-go'] = async () => {
   try { const d = await api('load'); applyData(d); go('home'); render(); toast('連線成功！'); }
   catch (e) { LS.del('pass'); toast(e.code === 'auth' ? '通行碼不對' : (e instanceof OfflineError ? '連不上，請確認網址和網路' : e.message)); }
 };
-A['setup-demo'] = async () => { LS.set('api', 'demo'); const d = await api('load'); applyData(d); go('home'); render(); };
+A['setup-demo'] = async () => { LS.set('api', 'demo'); const d = await api('load'); applyData(d); go('home'); render(); ensureDailyNote(); };
 A['reconnect'] = () => { if (!confirm('要重新設定連線嗎？')) return; LS.del('pass'); LS.del('cache'); if (isDemo()) LS.del('api'); S.loaded = false; render(); };
-A['tp-now'] = el => { V[el.dataset.k] = nowLocal(); refreshSheetTime(el.dataset.k); };
-A['tp-yday'] = el => { const cur = parseLocal(V[el.dataset.k] || nowLocal()); const y = addDays(new Date(), -1); y.setHours(cur.getHours(), cur.getMinutes(), 0, 0); V[el.dataset.k] = toLocal(y); refreshSheetTime(el.dataset.k); };
+A['tp-now'] = el => { V[el.dataset.k] = nowLocal(); V['_set_' + el.dataset.k] = false; refreshSheetTime(el.dataset.k); };
+A['tp-yday'] = el => { V['_set_' + el.dataset.k] = true; const cur = parseLocal(V[el.dataset.k] || nowLocal()); const y = addDays(new Date(), -1); y.setHours(cur.getHours(), cur.getMinutes(), 0, 0); V[el.dataset.k] = toLocal(y); refreshSheetTime(el.dataset.k); };
 A['sheet-bg'] = (el, e) => { if (e.target === el) closeSheet(); };
 
 A['water-quick'] = async el => { const at = nowLocal(); await saveRecord({ id: uid(), type: 'water', at, data: { ml: Number(el.dataset.ml) } }); V.greet = null; render(); };
-A['water-add'] = async el => { await saveRecord({ id: uid(), type: 'water', at: V.at || nowLocal(), data: { ml: Number(el.dataset.ml) } }); render(); };
-A['water-custom'] = async () => { const v = Number($('#w-custom').value); if (!(v > 0 && v < 5000)) return toast('請輸入水量'); await saveRecord({ id: uid(), type: 'water', at: V.at || nowLocal(), data: { ml: Math.round(v) } }); render(); };
+A['water-add'] = async el => { await saveRecord({ id: uid(), type: 'water', at: atOf('at'), data: { ml: Number(el.dataset.ml) } }); render(); };
+A['water-custom'] = async () => { const v = Number($('#w-custom').value); if (!(v > 0 && v < 5000)) return toast('請輸入水量'); await saveRecord({ id: uid(), type: 'water', at: atOf('at'), data: { ml: Math.round(v) } }); render(); };
 
 A['weight-open'] = () => openWeight();
-A['weight-save'] = async () => { const v = Number($('#wt').value); if (!(v > 20 && v < 300)) return toast('請輸入體重'); const ok = await saveRecord({ id: uid(), type: 'weight', at: V.wAt || nowLocal(), data: { kg: round(v, 1) } }); if (ok) { closeSheet(); render(); } };
+A['weight-save'] = async () => { const v = Number($('#wt').value); if (!(v > 20 && v < 300)) return toast('請輸入體重'); const ok = await saveRecord({ id: uid(), type: 'weight', at: atOf('wAt'), data: { kg: round(v, 1) } }); if (ok) { closeSheet(); render(); } };
 
-A['rec-edit'] = el => openRecEdit(el.dataset.id);
+A['rec-edit'] = el => { const r = S.records.find(x => x.id === el.dataset.id); if (r && r.type === 'fast') return openFastEdit(null, r.id); openRecEdit(el.dataset.id); };
 A['rec-save'] = async () => {
   const r = S.records.find(x => x.id === V.sheet.id); if (!r) return closeSheet();
-  const n = JSON.parse(JSON.stringify(r)); n.at = V.eAt || r.at; const v = Number($('#e-val').value);
+  const n = JSON.parse(JSON.stringify(r)); n.at = atOf('eAt'); const v = Number($('#e-val').value);
   if (r.type === 'water') { if (!(v > 0)) return toast('請輸入水量'); n.data.ml = Math.round(v); }
   if (r.type === 'weight') { if (!(v > 20)) return toast('請輸入體重'); n.data.kg = round(v, 1); }
   if (r.type === 'exercise') { if (!(v > 0)) return toast('請輸入分鐘'); n.data.minutes = Math.round(v); n.data.kcal = exKcal(n.data.kind, n.data.level || 2, n.data.minutes); }
@@ -771,7 +939,7 @@ A['ex-level'] = el => { V.level = Number(el.dataset.v); render(); };
 A['ex-save'] = async () => {
   if (!(V.min > 0 && V.min <= 600)) return toast('請選擇運動時間');
   const label = V.kind === 'custom' ? (V.custom || '其他運動') : EX[V.kind].label;
-  if (await saveRecord({ id: uid(), type: 'exercise', at: V.at || nowLocal(), data: { kind: V.kind, label, minutes: V.min, level: V.level, kcal: exKcal(V.kind, V.level, V.min) } })) { V.at = nowLocal(); render(); }
+  if (await saveRecord({ id: uid(), type: 'exercise', at: atOf('at'), data: { kind: V.kind, label, minutes: V.min, level: V.level, kcal: exKcal(V.kind, V.level, V.min) } })) { V.at = nowLocal(); V._set_at = false; render(); }
 };
 
 A['meal-mode'] = el => { V.mode = el.dataset.m; render(); };
@@ -779,15 +947,22 @@ A['meal-analyze'] = async () => {
   const txt = V.mode === 'text' ? (V.text || '').trim() : (V.note || '').trim();
   if (V.mode === 'text' && !txt) return toast('先描述一下吃了什麼喔');
   if (V.mode === 'photo' && !V.img) return toast('先拍一張照片喔');
-  V.busy = true; render();
+  V.busy = true; V.failMsg = ''; V.busyStart = Date.now(); V.wentAway = false; render();
+  const tick = setInterval(() => { const el = document.getElementById('busy-sec'); if (el) el.textContent = Math.round((Date.now() - V.busyStart) / 1000) + ' 秒'; }, 1000);
   try {
     const payload = { text: txt };
     if (V.mode === 'photo') { payload.image = V.img.split(',')[1]; payload.mime = 'image/jpeg'; }
     const d = await api('analyze', payload);
     V.result = cleanResult(d.result); V.at = V.at || nowLocal();
   } catch (e) {
-    toast(e instanceof OfflineError ? '沒有網路，稍後再記喔' : ('AI 估算失敗：' + (e.message || '請稍後再試')));
+    const keep = V.mode === 'photo' ? '照片還在，' : '文字還在，';
+    if (e instanceof SlowError) V.failMsg = 'AI 想太久了（超過 100 秒）。' + keep + '再試一次通常就會快很多。';
+    else if (e instanceof OfflineError && e.message === 'offline') V.failMsg = '現在沒有網路，' + keep + '有網路時再按一次就好。';
+    else if (e instanceof OfflineError) V.failMsg = (V.wentAway ? '剛剛切到別的 App，手機把連線中斷了。' : '連線中途斷掉了，可能是訊號不穩。') + keep + '再試一次就好。';
+    else if (e.code === 'quota') V.failMsg = '今天的免費 AI 額度用完了，明天會恢復。可以先用常用清單或自己加品項。';
+    else V.failMsg = 'AI 估算失敗：' + (e.message || '請稍後再試');
   }
+  clearInterval(tick);
   V.busy = false; render();
 };
 A['meal-type'] = el => { V.meal = el.dataset.v; render(); };
@@ -798,7 +973,7 @@ A['meal-reset'] = () => { V = { init: true, mode: V.mode, at: nowLocal(), addFav
 A['meal-save'] = async () => {
   const R = V.result; if (!R) return;
   const data = { meal: V.meal, name: R.name || '餐點', store: V.store || '', items: R.items, comment: R.comment || '' };
-  const rec = { id: V.editId || uid(), type: 'meal', at: V.at || nowLocal(), data };
+  const rec = { id: V.editId || uid(), type: 'meal', at: atOf('at'), data };
   const ok = await saveRecord(rec);
   if (!ok) return;
   if (V.addFav && !V.editId) {
@@ -815,21 +990,25 @@ A['fav-del'] = el => { if (!confirm('從常用清單移除？')) return; if (off
 A['fast-start'] = () => openFastTime('fast');
 A['fast-done'] = () => openFastTime('fast');
 A['fast-eat'] = () => openFastTime('eat');
+A['fast-reset'] = () => { if (!confirm('這次的斷食不記錄，從下次按「開始斷食」重新計算，可以嗎？')) return; if (setFast(null)) { toast('好的，下一餐吃完再按「開始斷食」就好'); render(); } };
+A['fast-eat-at'] = el => { V.fAt = el.dataset.at; V._set_fAt = true; V.fMode = 'eat'; A['fast-sheet-ok'](); };
 A['fast-confirm'] = async el => { if (await setFast({ mode: 'fasting', since: el.dataset.at })) { toast(cheer('fastStart')); render(); } };
 A['fast-sheet-ok'] = async () => {
-  const at = V.fAt || nowLocal();
+  const at = atOf('fAt');
   if (V.fMode === 'eat') {
-    const fs = fastState(); let rec = null;
+    const fs = fastState(); let rec = null, tooLongFast = 0;
     if (fs && fs.mode === 'fasting') {
       if (at <= fs.since) return toast('開始吃的時間要在斷食開始之後喔');
       const hours = round((parseLocal(at) - parseLocal(fs.since)) / 3600000, 1);
       rec = { id: uid(), type: 'fast', at, data: { start: fs.since, end: at, hours } };
-      if (hours < 12) rec = null; // 太短不算一次斷食
+      if (hours < 1) rec = null; // 不到 1 小時不記；未滿 12 小時照樣記錄，月曆顯示為灰色
+      if (hours > 48) { rec = null; tooLongFast = hours; } // 超過 48 小時多半是忘記按，不記錄
     }
     const before = xpInfo();
     if (await setFast({ mode: 'eating', since: at }, rec)) {
       closeSheet();
-      if (rec) { S.justSaved = Date.now(); const after = xpInfo(); if (after.lv > before.lv) S.celebrate = { lv: after.lv, stageUp: stageOf(after.lv).n > stageOf(before.lv).n }; toast(cheer('fast', '斷食 ' + rec.data.hours + ' 小時！') + '　+' + (after.xp - before.xp) + ' EXP'); }
+      if (rec) { S.justSaved = Date.now(); const after = xpInfo(); if (after.lv > before.lv) S.celebrate = { lv: after.lv, stageUp: stageOf(after.lv).n > stageOf(before.lv).n }; toast((rec.data.hours >= 16 ? cheer('fast', '斷食 ' + rec.data.hours + ' 小時！') : rec.data.hours >= 12 ? '斷食 ' + rec.data.hours + ' 小時，差一點點就 16 了，很棒！' : '斷食 ' + rec.data.hours + ' 小時，有開始就是好的。') + (after.xp > before.xp ? '　+' + (after.xp - before.xp) + ' EXP' : '')); }
+      else if (tooLongFast) toast('這次算起來有 ' + Math.round(tooLongFast) + ' 小時，應該是忘記按了，這次先不記錄喔');
       else toast('開始進食，記得細嚼慢嚥喔');
       render();
     }
@@ -839,9 +1018,24 @@ A['fast-sheet-ok'] = async () => {
 };
 
 A['rep-range'] = el => { V.range = Number(el.dataset.v); render(); };
+A['rep-tab'] = el => { V.rtab = el.dataset.v; render(); };
+A['cal-day'] = el => { V.calDay = el.dataset.k; render(); };
+A['cal-prev'] = () => { const ym = V.month || todayKey().slice(0, 7); const d = new Date(Number(ym.slice(0, 4)), Number(ym.slice(5, 7)) - 2, 1); V.month = d.getFullYear() + '-' + pad(d.getMonth() + 1); render(); };
+A['cal-next'] = () => { const ym = V.month || todayKey().slice(0, 7); const d = new Date(Number(ym.slice(0, 4)), Number(ym.slice(5, 7)), 1); const n = d.getFullYear() + '-' + pad(d.getMonth() + 1); if (n <= todayKey().slice(0, 7)) { V.month = n; render(); } };
+A['fast-edit'] = el => openFastEdit(null, el.dataset.id);
+A['fast-add'] = el => openFastEdit(el.dataset.k, null);
+A['fast-bf-save'] = () => {
+  const hrs = bfHours();
+  if (!(hrs > 0)) return toast('結束時間要在開始之後喔');
+  if (hrs > 48) return toast('超過 48 小時，請再確認一下時間');
+  const id = V.sheet && V.sheet.fastId;
+  if (saveRecord({ id: id || uid(), type: 'fast', at: V.bfE, data: { start: V.bfS, end: V.bfE, hours: hrs } }, 'fast')) { V.calDay = dayKey(V.bfE); closeSheet(); render(); }
+};
+A['fast-bf-del'] = () => { if (!confirm('確定刪除這筆 168 紀錄？')) return; if (deleteRecord(V.sheet.fastId)) { closeSheet(); render(); } };
 A['set'] = el => { const k = el.dataset.k; let v = el.dataset.v; if (k === 'speed') v = Number(v); if (k === 'fastOff') v = v === '1'; saveSettings({ [k]: v }); };
 
-const GUARD = { 'water-quick': 1, 'water-add': 1, 'water-custom': 1, 'weight-save': 1, 'rec-save': 1, 'rec-del': 1, 'ex-save': 1, 'meal-save': 1, 'meal-delete': 1, 'meal-analyze': 1, 'fast-sheet-ok': 1, 'fast-confirm': 1, 'setup-go': 1, 'fav-del': 1 };
+// 存檔後面板會自己關掉的按鈕不需要防連點，避免連續修改不同紀錄時被誤擋
+const GUARD = { 'water-quick': 1, 'water-add': 1, 'water-custom': 1, 'ex-save': 1, 'meal-save': 1, 'meal-delete': 1, 'meal-analyze': 1, 'fast-confirm': 1, 'setup-go': 1, 'fav-del': 1 };
 let lastTap = { k: '', t: 0 };
 document.addEventListener('click', e => {
   const el = e.target.closest('[data-act]'); if (!el) return;
@@ -859,7 +1053,7 @@ document.addEventListener('click', e => {
 
 /* 輸入變更 */
 const C = {};
-C['tp-set'] = el => { if (!el.value) return; let v = el.value.slice(0, 16); if (v > nowLocal()) v = nowLocal(); V[el.dataset.k] = v; refreshSheetTime(el.dataset.k); };
+C['tp-set'] = el => { if (!el.value) return; let v = el.value.slice(0, 16); if (v > nowLocal()) v = nowLocal(); V[el.dataset.k] = v; V['_set_' + el.dataset.k] = true; refreshSheetTime(el.dataset.k); };
 C['meal-file'] = async el => { const f = el.files && el.files[0]; if (!f) return; try { V.img = await compressImage(f); } catch (e) { toast(e.message); } render(); };
 C['meal-note'] = el => { V.note = el.value; };
 C['meal-text'] = el => { V.text = el.value; };
@@ -875,6 +1069,7 @@ C['item-kcal'] = el => {
 };
 C['ex-min-custom'] = el => { const v = Math.round(Number(el.value)); if (v > 0) { V.min = v; V.minCustom = true; render(); } };
 C['rep-day'] = el => { if (el.value) { V.day = el.value; render(); } };
+C['bf-set'] = el => { if (!el.value) return; let v = el.value.slice(0, 16); if (v > nowLocal()) v = nowLocal(); V[el.dataset.k] = v; const t = document.getElementById('bf-h'); if (t) t.textContent = bfText(); };
 C['set-num'] = el => { const v = el.value === '' ? '' : Number(el.value); saveSettings({ [el.dataset.k]: v }, true); };
 C['set-sel'] = el => { saveSettings({ [el.dataset.k]: Number(el.value) }); };
 document.addEventListener('change', e => { const el = e.target.closest('[data-change]'); if (!el) return; const f = C[el.dataset.change]; if (f) f(el, e); });
@@ -884,7 +1079,7 @@ document.addEventListener('input', e => { const el = e.target; if (el.dataset &&
 /* 每分鐘更新首頁時間 */
 setInterval(() => { if ((route || 'home') === 'home' && S.loaded && !$('#sheet-root').innerHTML && document.activeElement === document.body) render(); }, 60000);
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'hidden') { flushSettingsNow(); return; }
+  if (document.visibilityState === 'hidden') { if (V.busy) V.wentAway = true; flushSettingsNow(); return; }
   if (S.loaded) { flush(); if (!isDemo()) refresh(); }
 });
 window.addEventListener('online', () => flush());
@@ -899,6 +1094,7 @@ async function refresh() {
     applyData(d);
     const typing = document.activeElement && /INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName);
     if (!$('#sheet-root').innerHTML && !typing) render();
+    ensureDailyNote();
   }
   catch (e) { if (e.code === 'auth') { LS.del('pass'); S.loaded = false; render(); toast('通行碼不對，請重新輸入'); } else if (!S.loaded) { toast(e instanceof OfflineError ? '目前沒有網路，先顯示上次的資料' : e.message); } }
 }
@@ -911,6 +1107,6 @@ function boot() {
     if (outbox.length) { needRefresh = true; flush(); } else refresh();
   } else render();
 }
-window.__mochi = { S, xpInfo, calcTargets, dayStats, mealTotals, exKcal, stageOf };
+window.__mochi = { S, xpInfo, calcTargets, dayStats, mealTotals, exKcal, stageOf, buildSummary, fastByDay };
 boot();
 })();
