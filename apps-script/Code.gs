@@ -46,6 +46,7 @@ function route_(req) {
     case 'saveFav': return withLock_(function () { saveFav_(req.fav); return {}; });
     case 'delFav': return withLock_(function () { deleteRow_(SHEET_FAVS, req.id); return {}; });
     case 'analyze': return { result: analyzeMeal_(req.text || '', req.image || '', req.mime || 'image/jpeg') };
+    case 'note': return { cards: dailyNote_(req.summary || {}) };
     default: throw err_('未知的動作：' + req.action, 'bad');
   }
 }
@@ -181,36 +182,87 @@ function analyzeMeal_(text, image, mime) {
     'kcal（大卡）、protein（蛋白質 g）、carbs（碳水 g）、fat（脂肪 g）、fiber（膳食纖維 g）、sodium（鈉 mg）、sugar（糖 g），數字只填數值。',
     '另外給 name（整餐的簡短名稱，例如 雞腿便當）與 comment：用台灣繁體中文，以溫柔陪伴的語氣說一句 40 字以內的話，',
     '可以肯定優點，或溫和提醒鈉、糖、蛋白質，不要責備、不要說教、不要提到減重失敗。',
-    '如果照片不是食物，items 回傳空陣列，comment 說明看不出是食物。',
+    '【營養標示】如果照片是包裝上的營養標示，請直接讀表上的數字，不要用估的：',
+    '先看清楚是「每一份量」還是「每 100 公克」，以及「本包裝含幾份」；沒有特別說明時，預設使用者吃完整包，',
+    '把每份數值乘上份數，portion 寫成例如「1 包（2 份）」；如果使用者補充說明只吃一部分，就照比例計算。',
+    '標示上沒有的欄位（例如膳食纖維）填 0；comment 可以提醒一下這次是照營養標示計算的。',
+    '【台灣常見外食參考值】以下是常見份量的大約熱量範圍，估算時以此為基準，再依照片或描述的份量、做法（油炸、勾芡、滷汁）調整：',
+    '白飯一碗（約 200 公克）280 到 300 大卡；糙米或五穀飯一碗 260 到 290；滷肉飯小碗 300 到 400；',
+    '豬肉水餃一顆 45 到 60；鍋貼一顆 60 到 75；牛肉麵一碗 600 到 800；鍋燒意麵一碗 500 到 650；陽春麵一碗 350 到 450；',
+    '雞腿便當 800 到 950；排骨便當 750 到 900；控肉便當 900 到 1100；自助餐一格青菜 50 到 100；滷蛋或茶葉蛋一顆 75 到 90；',
+    '台式大雞排一塊 600 到 750；鹹酥雞一份（約 150 公克）450 到 600；',
+    '超商三角飯糰 180 到 250；超商茶葉蛋 75；超商雞胸肉一包 100 到 150；',
+    '原味蛋餅一份 250 到 300；饅頭夾蛋 350 到 400；蘿蔔糕兩片 250 到 300；',
+    '無糖豆漿 450 毫升 140 到 170；全脂拿鐵中杯 180 到 220；珍珠奶茶 700 毫升全糖 600 到 700、半糖 450 到 550、無糖 350 到 450；無糖茶 0；',
+    '香蕉一根 90 到 100；蘋果一顆 80 到 100；芭樂一顆 70 到 90。',
+    '如果照片既不是食物也不是營養標示，items 回傳空陣列，comment 說明看不出是食物。',
     '只回傳 JSON，格式：{"name":"","items":[{"name":"","portion":"","kcal":0,"protein":0,"carbs":0,"fat":0,"fiber":0,"sodium":0,"sugar":0}],"comment":""}'
   ].join('\n');
 
   var parts = [{ text: prompt }];
   if (image) parts.push({ inline_data: { mime_type: mime, data: image } });
-  var body = { contents: [{ role: 'user', parts: parts }], generationConfig: { temperature: 0.2, responseMimeType: 'application/json' } };
+  // 照片要看份量、讀標示，用「低度思考」兼顧準確與速度；純文字用最少思考就夠了
+  return callGemini_(parts, 0.2, image ? 'low' : 'minimal');
+}
 
+/**
+ * 呼叫 Gemini 並回傳解析好的 JSON。
+ * 為了加快速度，會限制模型的思考程度（Gemini 3 系列用 thinkingLevel，2.5 系列用 thinkingBudget）；
+ * 如果某個模型不接受這個設定，就自動改用預設再試一次。
+ */
+function callGemini_(parts, temperature, level) {
+  var p = PropertiesService.getScriptProperties();
+  var key = p.getProperty('GEMINI_KEY');
+  if (!key) throw err_('還沒設定 Gemini 金鑰（指令碼屬性 GEMINI_KEY）', 'setup');
   var models = [p.getProperty('GEMINI_MODEL'), 'gemini-flash-latest', 'gemini-2.5-flash', 'gemini-flash-lite-latest'].filter(function (m, i, a) { return m && a.indexOf(m) === i; });
   var lastErr = '';
   for (var i = 0; i < models.length; i++) {
-    var res = UrlFetchApp.fetch('https://generativelanguage.googleapis.com/v1beta/models/' + models[i] + ':generateContent', {
-      method: 'post', contentType: 'application/json', headers: { 'x-goog-api-key': key },
-      payload: JSON.stringify(body), muteHttpExceptions: true
-    });
-    var code = res.getResponseCode();
-    if (code === 200) {
-      var j = JSON.parse(res.getContentText());
-      var txt = ((((j.candidates || [])[0] || {}).content || {}).parts || []).map(function (x) { return x.text || ''; }).join('');
-      txt = txt.replace(/^```(json)?/i, '').replace(/```$/, '').trim();
-      try { return JSON.parse(txt); } catch (x) { lastErr = 'AI 回覆格式不正確'; continue; }
+    var model = models[i];
+    var lv = level || 'minimal';
+    var think = /2\.5/.test(model) ? { thinkingBudget: lv === 'low' ? 1024 : 0 } : { thinkingLevel: lv };
+    var tries = [think, null];
+    for (var t = 0; t < tries.length; t++) {
+      var cfg = { temperature: temperature, responseMimeType: 'application/json' };
+      if (tries[t]) cfg.thinkingConfig = tries[t];
+      var res = UrlFetchApp.fetch('https://generativelanguage.googleapis.com/v1beta/models/' + model + ':generateContent', {
+        method: 'post', contentType: 'application/json', headers: { 'x-goog-api-key': key },
+        payload: JSON.stringify({ contents: [{ role: 'user', parts: parts }], generationConfig: cfg }), muteHttpExceptions: true
+      });
+      var code = res.getResponseCode();
+      if (code === 200) {
+        var j = JSON.parse(res.getContentText());
+        var txt = ((((j.candidates || [])[0] || {}).content || {}).parts || []).filter(function (x) { return !x.thought; }).map(function (x) { return x.text || ''; }).join('');
+        txt = txt.replace(/^```(json)?/i, '').replace(/```$/, '').trim();
+        try { return JSON.parse(txt); } catch (x) { lastErr = 'AI 回覆格式不正確'; break; }
+      }
+      if (code === 429) throw err_('今天的免費額度用完了，明天再試或改用常用清單', 'quota');
+      var body = res.getContentText();
+      if ((code === 400 || code === 403) && /API key/i.test(body)) throw err_('Gemini 金鑰不正確，請檢查 GEMINI_KEY', 'setup');
+      if (code === 400 && tries[t] && /thinking/i.test(body)) continue;
+      lastErr = 'Gemini 錯誤代碼 ' + code;
+      break;
     }
-    if (code === 429) throw err_('今天的免費額度用完了，明天再試或改用常用清單', 'quota');
-    if (code === 400 || code === 403) {
-      var t = res.getContentText();
-      if (/API key/i.test(t)) throw err_('Gemini 金鑰不正確，請檢查 GEMINI_KEY', 'setup');
-    }
-    lastErr = 'Gemini 錯誤代碼 ' + code;
   }
   throw err_(lastErr || 'AI 暫時無法使用', 'ai');
+}
+
+/* ---------- 麻糬每日鼓勵 ---------- */
+function dailyNote_(summary) {
+  var prompt = [
+    '你是一隻叫「麻糬」的白色小兔子，是使用者的減重冒險夥伴，個性溫柔、可愛、會陪伴。',
+    '使用者是台灣的上班族，正在用 168 間歇性斷食、喝水、運動來減重。',
+    '以下是她最近的紀錄（JSON）。last7days 是最近 7 天（不含今天），lastWeek 是再前一週的統計。',
+    '數字 0 代表那天沒有記錄，不一定是沒有做，不要因此責備。fastHours 是那天結束的斷食時數，16 以上算完成、12 到 16 算差一點。',
+    '請寫 3 到 4 張鼓勵小卡，每張一句話，40 字以內，用台灣繁體中文，以麻糬的口吻說話（可以用「我」自稱）。',
+    '規則：先找出做得好的地方具體誇獎，一定要提到真實數字（例如「168 完成 5 天」「喝水達標 3 天」）；',
+    '和上週比有進步就說出來；還沒做到的用邀請的語氣（例如「要不要一起…」），不責備、不說教、不提失敗、不給醫療建議；',
+    '沒有資料的項目不要編造；昨天特別好的事可以單獨誇獎。',
+    'type 只能是 fast、water、weight、exercise、meal、cheer 其中之一。',
+    '只回傳 JSON，格式：{"cards":[{"type":"fast","text":""}]}',
+    '紀錄：' + JSON.stringify(summary)
+  ].join('\n');
+  var r = callGemini_([{ text: prompt }], 0.8, 'minimal');
+  return Array.isArray(r.cards) ? r.cards.slice(0, 4) : [];
 }
 
 /** 測試 Gemini 金鑰：在編輯器選這個函式按「執行」，看執行記錄 */
